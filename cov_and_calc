@@ -1,0 +1,73 @@
+#!/bin/bash
+
+#script for evaluating coverage depth and breadth
+#
+
+for r1 in $(cat ./reads.R1.list); do
+
+    name=$(basename $r1 .trimmed.1.fastq.gz);
+    r2=${r1/1.fastq.gz/2.fastq.gz};
+
+    echo $name;
+
+cat << HERE > qsub/job_$name.sh
+#!/bin/bash -l
+#
+#$ -N cov_$name
+#$ -cwd
+#$ -pe smp 4-8
+#$ -l mem_free=16G
+#$ -q short.q
+#$ -o /path/to/20230717.Miseq-cov/logs
+#$ -e /path/to/20230717.Miseq-cov/logs
+#$ -l max_mem=16G
+#$ -l max_runtime=00:30:00
+
+date
+module load Skesa/2.3.0 bowtie2/2.2.9 samtools
+
+mydir="/path/to/20230717.Miseq-cov/";
+read1="${r1}";
+read2="${r2}";
+
+
+#de novo assembly
+skesa --fastq \${read1} \${read2} --cores \$NSLOTS --memory 16 > \$mydir/out.skesa/$name.skesa.fa;
+
+#mapping cov vs denovo
+bowtie2-build --threads 4 \$mydir/out.skesa/$name.skesa.fa \$mydir/out.skesa/$name.skesa;
+
+bowtie2 --local --threads \$NSLOTS -x \$mydir/out.skesa/$name.skesa -1 \${read1} -2 \${read2} > \$mydir/out.bowtie2/$name.denovo.bam;
+samtools sort --threads 4 \$mydir/out.bowtie2/$name.denovo.bam > \$mydir/out.bowtie2/$name.denovo.sorted.bam;
+mv \$mydir/out.bowtie2/$name.denovo.sorted.bam \$mydir/out.bowtie2/$name.denovo.bam;
+samtools depth -aa \$mydir/out.bowtie2/$name.denovo.bam > \$mydir/out.samtools/$name.denovo.depth;
+samtools flagstat \$mydir/out.bowtie2/$name.denovo.bam > \$mydir/out.samtools/$name.denovo.flagstat;
+
+#mapping cov vs reference
+bowtie2 --local --threads \$NSLOTS -x \$mydir/reference/NCTC13129 -1 \${read1} -2 \${read2} > \$mydir/out.bowtie2/$name.reference.bam;
+samtools sort --threads 4 \$mydir/out.bowtie2/$name.reference.bam > \$mydir/out.bowtie2/$name.reference.sorted.bam;
+mv \$mydir/out.bowtie2/$name.reference.sorted.bam \$mydir/out.bowtie2/$name.reference.bam;
+samtools depth -aa \$mydir/out.bowtie2/$name.reference.bam > \$mydir/out.samtools/$name.reference.depth;
+samtools flagstat \$mydir/out.bowtie2/$name.reference.bam > \$mydir/out.samtools/$name.reference.flagstat;
+
+/scicomp/home-pure/yrh8/Tools/Bpertussis_repeats/src/depth.slider.pl -cov \$mydir/out.samtools/$name.reference.depth -out \$mydir/out.samtools/$name.reference.depth.10k.tsv -win 10000 -step 5000
+
+#basic stats
+DLEN=\$(cat \$mydir/out.samtools/$name.denovo.depth | wc -l);
+DMAP=\$(cat \$mydir/out.samtools/$name.denovo.flagstat | grep -m 1 mapped | grep -oP "[0-9.]*%");
+DCOV=\$(cat \$mydir/out.samtools/$name.denovo.depth | awk '{n++;sum+=\$3} END {print n?sum/n:0}');
+DBR20=\$(cat \$mydir/out.samtools/$name.denovo.depth | awk '\$3>=20' | wc -l);
+DBR50=\$(cat \$mydir/out.samtools/$name.denovo.depth | awk '\$3>=50' | wc -l);
+
+RLEN=\$(cat \$mydir/out.samtools/$name.reference.depth | wc -l);
+RMAP=\$(cat \$mydir/out.samtools/$name.reference.flagstat | grep -m 1 mapped | grep -oP "[0-9.]*%");
+RCOV=\$(cat \$mydir/out.samtools/$name.reference.depth | awk '{n++;sum+=\$3} END {print n?sum/n:0}');
+RBR20=\$(cat \$mydir/out.samtools/$name.reference.depth | awk '\$3>=20' | wc -l);
+RBR50=\$(cat \$mydir/out.samtools/$name.reference.depth | awk '\$3>=50' | wc -l);
+
+echo -e "ReadID\tDenovo-len\t\tDenovo-mapped\tDenovo-cov\tDenovo-b20\tDenovo-b50\tRef-len\tRef-mapped\tRef-cov\tRef-b20\tRef-b50" > \$mydir/out.summ/$name.summ.tsv;
+echo -e "$name\t\$DLEN\t\$DMAP\t\$DCOV\t\$DBR20\t\$DBR50\t\$RLEN\t\$RMAP\t\$RCOV\t\$RBR20\t\$RBR50" >> \$mydir/out.summ/$name.summ.tsv;
+
+HERE
+
+done
